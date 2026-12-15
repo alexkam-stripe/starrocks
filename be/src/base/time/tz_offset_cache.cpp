@@ -359,7 +359,7 @@ int64_t TzOffsetCache::_offset_in_bound_zone_slow(int64_t unix_sec) {
 }
 
 int64_t TzOffsetCache::unix_for_civil(int64_t civil_as_utc_sec, int year, int month, int day, int hour, int minute,
-                                      int second, const cctz::time_zone& tz) {
+                                      int second, const cctz::time_zone& tz, SkippedCivilTime skipped) {
     if (_civil_window.has_value && tz == _civil_window.zone && civil_as_utc_sec >= _civil_window.lo &&
         civil_as_utc_sec < _civil_window.hi) {
         return civil_as_utc_sec - _civil_window.offset;
@@ -370,8 +370,12 @@ int64_t TzOffsetCache::unix_for_civil(int64_t civil_as_utc_sec, int year, int mo
     // cost here -- unlike the hot path above, which never touches it.
     const cctz::civil_second cs(year, month, day, hour, minute, second);
     const cctz::time_zone::civil_lookup cl = tz.lookup(cs);
+    // For a SKIPPED time, cl.pre uses the offset in force before the gap, which lands after the
+    // transition by as much as the time is into the gap; cl.trans is the transition itself.
     const cctz::time_point<cctz::seconds> answer =
-            (cl.kind == cctz::time_zone::civil_lookup::SKIPPED) ? cl.trans : cl.pre;
+            (cl.kind == cctz::time_zone::civil_lookup::SKIPPED && skipped == SkippedCivilTime::kTransition)
+                    ? cl.trans
+                    : cl.pre;
     const int64_t answer_unix = answer.time_since_epoch().count();
 
     if (cl.kind != cctz::time_zone::civil_lookup::UNIQUE) {

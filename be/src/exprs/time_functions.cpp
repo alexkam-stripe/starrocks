@@ -320,11 +320,15 @@ StatusOr<ColumnPtr> TimeFunctions::convert_tz_general(FunctionContext* context, 
             continue;
         }
 
-        if (!ts_value.from_cctz_timezone(timezone_hsscan, from_format, ctz) ||
-            !ts_value.unix_timestamp(&timestamp, ctz)) {
+        if (!ts_value.from_cctz_timezone(timezone_hsscan, from_format, ctz)) {
             result.append_null();
             continue;
         }
+        // Resolved as convert_tz_const resolves it: a time skipped by a DST gap moves forward by the gap
+        // (cl.pre), and a repeated time takes the earlier instant (also cl.pre).
+        timestamp = ctz.lookup(cctz::civil_second(year, month, day, hour, minute, second))
+                            .pre.time_since_epoch()
+                            .count();
 
         DateTimeValue ts_value2;
         if (!ts_value2.from_cctz_timezone(timezone_hsscan, to_format, ctz) ||
@@ -373,7 +377,9 @@ StatusOr<ColumnPtr> TimeFunctions::convert_tz_const(FunctionContext* context, co
         // (cctz's civil_second operators normalize through cctz::detail::impl::n_min, which
         // dwarfs everything else in this loop once cache misses become rare).
         int64_t civil_as_utc_sec = datetime_value.to_unix_second();
-        int64_t unix_sec = cache.unix_for_civil(civil_as_utc_sec, year, month, day, hour, minute, second, from);
+        // A time skipped by a DST gap in `from` moves forward by the gap, as FE constant folding does.
+        int64_t unix_sec = cache.unix_for_civil(civil_as_utc_sec, year, month, day, hour, minute, second, from,
+                                                TzOffsetCache::SkippedCivilTime::kShiftForward);
         int64_t offset = cache.offset_for_unix(unix_sec, to);
 
         TimestampValue ts;

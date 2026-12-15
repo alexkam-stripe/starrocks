@@ -52,9 +52,20 @@ int64_t civil_as_utc_seconds(const cctz::civil_second& cs) {
     return cs - cctz::civil_second(1970, 1, 1, 0, 0, 0);
 }
 
-int64_t call_unix_for_civil(TzOffsetCache& cache, const cctz::civil_second& cs, const cctz::time_zone& tz) {
+int64_t call_unix_for_civil(TzOffsetCache& cache, const cctz::civil_second& cs, const cctz::time_zone& tz,
+                            TzOffsetCache::SkippedCivilTime skipped = TzOffsetCache::SkippedCivilTime::kTransition) {
     return cache.unix_for_civil(civil_as_utc_seconds(cs), cs.year(), cs.month(), cs.day(), cs.hour(), cs.minute(),
-                                cs.second(), tz);
+                                cs.second(), tz, skipped);
+}
+
+// kShiftForward resolves every civil time to cctz's "pre" instant: the unique instant, the earlier of two
+// repeated ones, or (for a skipped time) the instant of the pre-transition offset.
+int64_t ground_truth_unix_for_civil(const cctz::civil_second& cs, const cctz::time_zone& tz,
+                                    TzOffsetCache::SkippedCivilTime skipped) {
+    if (skipped == TzOffsetCache::SkippedCivilTime::kShiftForward) {
+        return tz.lookup(cs).pre.time_since_epoch().count();
+    }
+    return ground_truth_unix_for_civil(cs, tz).time_since_epoch().count();
 }
 
 } // namespace
@@ -363,55 +374,59 @@ PARALLEL_TEST(TzOffsetCacheTest, batch_forms_past_explicit_table_do_not_poison_c
 }
 
 // Same idea for unix_for_civil, additionally probing exactly the SKIPPED (nonexistent) and
-// REPEATED (ambiguous) civil ranges around each transition, where cctz::convert()'s tie-break
-// (SKIPPED -> transition instant, REPEATED -> earlier/"pre" instant) must be reproduced exactly.
+// REPEATED (ambiguous) civil ranges around each transition. With kTransition, cctz::convert()'s tie-break
+// (SKIPPED -> transition instant, REPEATED -> earlier/"pre" instant) must be reproduced exactly; with
+// kShiftForward, a SKIPPED time resolves to the "pre" instant too.
 PARALLEL_TEST(TzOffsetCacheTest, unix_for_civil_matches_ground_truth) {
-    std::vector<std::string> zones = {
-            "America/Los_Angeles", "Europe/London", "Australia/Lord_Howe", "UTC", "+08:00", "-08:00"};
-    for (const auto& name : zones) {
-        // find_cctz_time_zone (not cctz::load_time_zone, which only understands IANA names) is
-        // what production code actually resolves timezone strings with, and is what makes
-        // "+08:00"/"-08:00" -- fixed-offset, no-DST-table zones -- work in this list.
-        cctz::time_zone tz;
-        ASSERT_TRUE(TimezoneUtils::find_cctz_time_zone(name, tz)) << name;
+    for (auto skipped :
+         {TzOffsetCache::SkippedCivilTime::kTransition, TzOffsetCache::SkippedCivilTime::kShiftForward}) {
+        std::vector<std::string> zones = {
+                "America/Los_Angeles", "Europe/London", "Australia/Lord_Howe", "UTC", "+08:00", "-08:00"};
+        for (const auto& name : zones) {
+            // find_cctz_time_zone (not cctz::load_time_zone, which only understands IANA names) is
+            // what production code actually resolves timezone strings with, and is what makes
+            // "+08:00"/"-08:00" -- fixed-offset, no-DST-table zones -- work in this list.
+            cctz::time_zone tz;
+            ASSERT_TRUE(TimezoneUtils::find_cctz_time_zone(name, tz)) << name;
 
-        TzOffsetCache cache;
-        std::mt19937_64 rng(999);
+            TzOffsetCache cache;
+            std::mt19937_64 rng(999);
 
-        auto tp = cctz::time_point<cctz::seconds>::min();
-        cctz::time_zone::civil_transition trans;
-        int count = 0;
-        while (tz.next_transition(tp, &trans) && count < 500) {
-            for (cctz::civil_second base : {trans.from, trans.to}) {
-                for (int64_t d : {-3660LL, -3601LL, -1LL, 0LL, 1LL, 3600LL, 3660LL, 86400LL, -86400LL}) {
-                    cctz::civil_second cs = base + d;
-                    int64_t got = call_unix_for_civil(cache, cs, tz);
-                    int64_t want = ground_truth_unix_for_civil(cs, tz).time_since_epoch().count();
-                    EXPECT_EQ(got, want) << name << " cs=" << cs;
+            auto tp = cctz::time_point<cctz::seconds>::min();
+            cctz::time_zone::civil_transition trans;
+            int count = 0;
+            while (tz.next_transition(tp, &trans) && count < 500) {
+                for (cctz::civil_second base : {trans.from, trans.to}) {
+                    for (int64_t d : {-3660LL, -3601LL, -1LL, 0LL, 1LL, 3600LL, 3660LL, 86400LL, -86400LL}) {
+                        cctz::civil_second cs = base + d;
+                        int64_t got = call_unix_for_civil(cache, cs, tz, skipped);
+                        int64_t want = ground_truth_unix_for_civil(cs, tz, skipped);
+                        EXPECT_EQ(got, want) << name << " cs=" << cs;
+                    }
                 }
+                tp = tz.lookup(trans.to).trans;
+                ++count;
             }
-            tp = tz.lookup(trans.to).trans;
-            ++count;
-        }
 
-        std::vector<cctz::civil_second> samples;
-        std::uniform_int_distribution<int> yd(1970, 2060), md(1, 12), dd(1, 28), hd(0, 23), mnd(0, 59), sd(0, 59);
-        for (int i = 0; i < 20000; ++i) {
-            samples.emplace_back(yd(rng), md(rng), dd(rng), hd(rng), mnd(rng), sd(rng));
-        }
-        std::sort(samples.begin(), samples.end());
-        for (auto& cs : samples) {
-            int64_t got = call_unix_for_civil(cache, cs, tz);
-            int64_t want = ground_truth_unix_for_civil(cs, tz).time_since_epoch().count();
-            EXPECT_EQ(got, want) << name << " cs=" << cs;
-        }
+            std::vector<cctz::civil_second> samples;
+            std::uniform_int_distribution<int> yd(1970, 2060), md(1, 12), dd(1, 28), hd(0, 23), mnd(0, 59), sd(0, 59);
+            for (int i = 0; i < 20000; ++i) {
+                samples.emplace_back(yd(rng), md(rng), dd(rng), hd(rng), mnd(rng), sd(rng));
+            }
+            std::sort(samples.begin(), samples.end());
+            for (auto& cs : samples) {
+                int64_t got = call_unix_for_civil(cache, cs, tz, skipped);
+                int64_t want = ground_truth_unix_for_civil(cs, tz, skipped);
+                EXPECT_EQ(got, want) << name << " cs=" << cs;
+            }
 
-        std::shuffle(samples.begin(), samples.end(), rng);
-        TzOffsetCache shuffled_cache;
-        for (auto& cs : samples) {
-            int64_t got = call_unix_for_civil(shuffled_cache, cs, tz);
-            int64_t want = ground_truth_unix_for_civil(cs, tz).time_since_epoch().count();
-            EXPECT_EQ(got, want) << name << " (shuffled) cs=" << cs;
+            std::shuffle(samples.begin(), samples.end(), rng);
+            TzOffsetCache shuffled_cache;
+            for (auto& cs : samples) {
+                int64_t got = call_unix_for_civil(shuffled_cache, cs, tz, skipped);
+                int64_t want = ground_truth_unix_for_civil(cs, tz, skipped);
+                EXPECT_EQ(got, want) << name << " (shuffled) cs=" << cs;
+            }
         }
     }
 }

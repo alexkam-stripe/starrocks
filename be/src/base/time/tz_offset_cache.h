@@ -84,10 +84,21 @@ public:
         return _offset_in_bound_zone_slow(unix_sec);
     }
 
+    // How unix_for_civil resolves a SKIPPED (nonexistent) civil time, i.e. one inside a DST gap.
+    enum class SkippedCivilTime {
+        // The transition instant, as cctz::convert(civil_second, tz) does: 02:30 in a 02:00 -> 03:00
+        // gap becomes 03:00.
+        kTransition,
+        // The instant of the pre-transition offset, which shifts the time forward by the length of
+        // the gap: 02:30 becomes 03:30. This is what java.time (ZonedDateTime.of, used by FE constant
+        // folding) and Trino do.
+        kShiftForward,
+    };
+
     // Interprets the wall-clock fields (year, month, day, hour, minute, second) as being in `tz`
-    // and returns the absolute unix-second instant, matching cctz::convert(civil_second, tz)'s
-    // tie-break exactly: a SKIPPED (nonexistent) civil time resolves to the transition instant, a
-    // REPEATED (ambiguous) one resolves to the earlier ("pre") instant. Ambiguous inputs are
+    // and returns the absolute unix-second instant. A SKIPPED (nonexistent) civil time resolves as
+    // `skipped` says; the default matches cctz::convert(civil_second, tz) exactly. A REPEATED
+    // (ambiguous) one always resolves to the earlier ("pre") instant. Ambiguous inputs are
     // always re-resolved through the authoritative cctz lookup and are never cached (they are
     // rare -- at most ~1 hour per DST transition).
     //
@@ -98,7 +109,7 @@ public:
     // cache-hit path never has to touch cctz::civil_second at all. Passing a value inconsistent
     // with the other fields is a caller bug; it is only used verbatim, never re-derived.
     int64_t unix_for_civil(int64_t civil_as_utc_sec, int year, int month, int day, int hour, int minute, int second,
-                           const cctz::time_zone& tz);
+                           const cctz::time_zone& tz, SkippedCivilTime skipped = SkippedCivilTime::kTransition);
 
 private:
     // `zone` records which cctz::time_zone the window was computed for. An instance's (from, to)

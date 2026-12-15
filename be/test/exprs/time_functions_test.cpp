@@ -2943,9 +2943,9 @@ TEST_F(TimeFunctionsTest, convertTzConstDstBoundaryTest) {
     }
     {
         // America/Los_Angeles -> UTC: exercises the civil-time (`from`) window cache, including
-        // a SKIPPED (nonexistent) civil time and a REPEATED (ambiguous) one -- cctz::convert()'s
-        // documented tie-break is: SKIPPED -> the transition instant, REPEATED -> the earlier
-        // ("pre") instant. Both must match exactly, cache or no cache.
+        // a SKIPPED (nonexistent) civil time and a REPEATED (ambiguous) one. convert_tz resolves them
+        // as FE constant folding (java.time) does: SKIPPED -> shifted forward by the gap, REPEATED ->
+        // the earlier ("pre") instant. Both must match exactly, cache or no cache.
         auto tc = TimestampColumn::create();
         tc->append(TimestampValue::create(2021, 7, 4, 12, 0, 0));   // ordinary summer (local)
         tc->append(TimestampValue::create(2021, 11, 7, 1, 30, 0));  // REPEATED civil time (pre)
@@ -2962,7 +2962,7 @@ TEST_F(TimeFunctionsTest, convertTzConstDstBoundaryTest) {
 
         TimestampValue res[] = {
                 TimestampValue::create(2021, 7, 4, 19, 0, 0),   TimestampValue::create(2021, 11, 7, 8, 30, 0),
-                TimestampValue::create(2021, 3, 14, 9, 59, 59), TimestampValue::create(2021, 3, 14, 10, 0, 0),
+                TimestampValue::create(2021, 3, 14, 9, 59, 59), TimestampValue::create(2021, 3, 14, 10, 30, 0),
                 TimestampValue::create(2021, 11, 7, 10, 0, 0),  TimestampValue::create(2021, 3, 14, 10, 0, 0),
                 TimestampValue::create(2021, 11, 7, 8, 59, 59), TimestampValue::create(2021, 1, 4, 20, 0, 0),
                 TimestampValue::create(2021, 7, 4, 19, 0, 0),
@@ -2984,6 +2984,76 @@ TEST_F(TimeFunctionsTest, convertTzConstDstBoundaryTest) {
         ASSERT_TRUE(
                 TimeFunctions::convert_tz_close(utils.get_fn_ctx(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
+    }
+}
+
+// A wall-clock time that a DST gap skips moves forward by the length of the gap, and a repeated one takes
+// the earlier instant, in both the constant-zone path (convert_tz_const) and the per-row path
+// (convert_tz_general). FE constant folding (java.time ZonedDateTime.of) gives the same results, so a
+// folded literal and a column agree.
+TEST_F(TimeFunctionsTest, convertTzResolvesDstGapsAndOverlapsLikeFeFolding) {
+    struct Case {
+        const char* zone;
+        TimestampValue local;
+        TimestampValue utc;
+    };
+    const Case cases[] = {
+            // 2024-03-10 02:00 -> 03:00 PST -> PDT: 02:30 is skipped and becomes 03:30 PDT.
+            {"America/Los_Angeles", TimestampValue::create(2024, 3, 10, 2, 30, 0),
+             TimestampValue::create(2024, 3, 10, 10, 30, 0)},
+            // 2024-11-03 01:30 occurs twice; the earlier one is 01:30 PDT.
+            {"America/Los_Angeles", TimestampValue::create(2024, 11, 3, 1, 30, 0),
+             TimestampValue::create(2024, 11, 3, 8, 30, 0)},
+            // 2024-03-31 02:00 -> 03:00 CET -> CEST: 02:30 becomes 03:30 CEST.
+            {"Europe/Berlin", TimestampValue::create(2024, 3, 31, 2, 30, 0),
+             TimestampValue::create(2024, 3, 31, 1, 30, 0)},
+            // 2024-10-27 02:30 occurs twice; the earlier one is 02:30 CEST.
+            {"Europe/Berlin", TimestampValue::create(2024, 10, 27, 2, 30, 0),
+             TimestampValue::create(2024, 10, 27, 0, 30, 0)},
+            // A 30-minute gap: 2024-10-06 02:00 -> 02:30 (+10:30 -> +11:00). 02:15 becomes 02:45 +11:00.
+            {"Australia/Lord_Howe", TimestampValue::create(2024, 10, 6, 2, 15, 0),
+             TimestampValue::create(2024, 10, 5, 15, 45, 0)},
+            // Unique times are unchanged.
+            {"America/Los_Angeles", TimestampValue::create(2024, 3, 10, 3, 0, 0),
+             TimestampValue::create(2024, 3, 10, 10, 0, 0)},
+    };
+
+    for (bool constant_zones : {true, false}) {
+        for (const auto& c : cases) {
+            auto tc = TimestampColumn::create();
+            tc->append(c.local);
+            ColumnPtr from;
+            ColumnPtr to;
+            if (constant_zones) {
+                from = ColumnHelper::create_const_column<TYPE_VARCHAR>(c.zone, 1);
+                to = ColumnHelper::create_const_column<TYPE_VARCHAR>("UTC", 1);
+            } else {
+                auto from_col = BinaryColumn::create();
+                from_col->append(c.zone);
+                auto to_col = BinaryColumn::create();
+                to_col->append("UTC");
+                from = std::move(from_col);
+                to = std::move(to_col);
+            }
+            Columns columns{tc, from, to};
+
+            FunctionUtils utils;
+            utils.get_fn_ctx()->set_constant_columns(columns);
+            utils.get_fn_ctx()->_arg_types.emplace_back(TYPE_DATETIME);
+            utils.get_fn_ctx()->_arg_types.emplace_back(TYPE_VARCHAR);
+            utils.get_fn_ctx()->_arg_types.emplace_back(TYPE_VARCHAR);
+
+            ASSERT_TRUE(TimeFunctions::convert_tz_prepare(utils.get_fn_ctx(),
+                                                          FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                                .ok());
+            ColumnPtr result = TimeFunctions::convert_tz(utils.get_fn_ctx(), columns).value();
+            auto data = ColumnHelper::cast_to<TYPE_DATETIME>(ColumnHelper::get_data_column(result.get()));
+            ASSERT_EQ(c.utc, data->get_data()[0])
+                    << c.zone << " " << c.local.to_string() << (constant_zones ? " (const)" : " (general)");
+            ASSERT_TRUE(TimeFunctions::convert_tz_close(utils.get_fn_ctx(),
+                                                        FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                                .ok());
+        }
     }
 }
 
